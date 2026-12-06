@@ -1,0 +1,229 @@
+// ATR Normalized Relative Strength V3
+// New script. Rebuild of "ATR NRS V2" (v15) using the plumbing from the sector script (v28).
+// Stock (chart symbol) vs SPY / QQQ / IWM / one sector-or-custom ETF.
+// RS = ATR-normalized rolling sum of the stock minus the same for the benchmark.
+//@version=6
+indicator("ATR Normalized Relative Strength V3", shorttitle="ATR RS V3", overlay=false, max_labels_count=50)
+
+// ===== INPUTS =====
+atrLength    = input.int(14, "ATR Length", minval=1)
+lookbackBars = input.int(63, "Lookback (bars)", minval=5,
+     tooltip="Rolling window for the RS sum. On daily bars: ~21 = 1 month, ~63 = 3 months, ~126 = 6 months.")
+useFixedAtr  = input.bool(false, "Fixed-Window ATR Normalization",
+     tooltip="Off: sum of (daily move / that bar's ATR) over the window. On: sum of raw moves over the window divided by one ATR(lookback).")
+useDaily     = input.bool(true, "Compute on daily bars (intraday charts)",
+     tooltip="On an intraday chart, compute everything on the last COMPLETED daily bar, so ATR(14) and the lookback mean days and the lines do not repaint. The lines then update once per day. On daily-or-higher charts this has no effect and the chart timeframe is used.")
+
+selSource = input.string("SPY", "Selected Benchmark (drives background, shapes, alerts)", options=["SPY", "QQQ", "IWM", "Sector / Custom"])
+extraMode = input.string("Sector ETF", "Sector / Custom Mode", options=["Sector ETF", "Custom Symbol"])
+sectorDisplay = input.string("XLK - Technology", "Sector ETF",
+     options=["XLK - Technology", "XLF - Financials", "XLE - Energy", "XLV - Health Care", "XLI - Industrials", "XLY - Consumer Discretionary", "XLC - Communication Services", "XLB - Materials", "XLP - Consumer Staples", "XLRE - Real Estate", "XLU - Utilities", "SMH - Semiconductors", "IGV - Software"],
+     tooltip="Used when Sector / Custom Mode is Sector ETF")
+customSymbol = input.symbol("NASDAQ:SMH", "Custom Symbol", tooltip="Used when Sector / Custom Mode is Custom Symbol")
+
+showSPY   = input.bool(true, "Show RS vs SPY", group="Lines")
+showQQQ   = input.bool(true, "Show RS vs QQQ", group="Lines")
+showIWM   = input.bool(true, "Show RS vs IWM", group="Lines")
+showExtra = input.bool(true, "Show RS vs Sector / Custom", group="Lines")
+showCum   = input.bool(false, "Show stock and selected benchmark cumulative lines", group="Lines")
+showLabels = input.bool(true, "Show right-edge labels", group="Lines")
+minSep    = input.float(0.4, "Label min separation (RS units)", minval=0.0, group="Lines")
+
+hiLookback = input.int(50, "RS new-high lookback (bars)", minval=2, group="Signals")
+
+// ===== TICKERS (exchange-prefixed) =====
+sectorTicker = switch sectorDisplay
+    "XLK - Technology"             => "AMEX:XLK"
+    "XLF - Financials"             => "AMEX:XLF"
+    "XLE - Energy"                 => "AMEX:XLE"
+    "XLV - Health Care"            => "AMEX:XLV"
+    "XLI - Industrials"            => "AMEX:XLI"
+    "XLY - Consumer Discretionary" => "AMEX:XLY"
+    "XLC - Communication Services" => "AMEX:XLC"
+    "XLB - Materials"              => "AMEX:XLB"
+    "XLP - Consumer Staples"       => "AMEX:XLP"
+    "XLRE - Real Estate"           => "AMEX:XLRE"
+    "XLU - Utilities"              => "AMEX:XLU"
+    "SMH - Semiconductors"         => "NASDAQ:SMH"
+    "IGV - Software"               => "CBOE:IGV"
+    =>                                "AMEX:XLK"
+
+extraTicker = extraMode == "Custom Symbol" ? customSymbol : sectorTicker
+extraParts  = str.split(extraTicker, ":")
+extraName   = array.size(extraParts) > 1 ? array.get(extraParts, 1) : array.get(extraParts, 0)
+
+// ===== CORE: ATR-normalized rolling sum, evaluated in the requested symbol's own context =====
+// 0.0 when ATR is not > 0; nz() on every per-bar move so one na bar cannot blank the line.
+f_cum() =>
+    atrNow = ta.atr(atrLength)
+    atrWin = ta.atr(lookbackBars)
+    perBar = atrNow > 0 ? nz((close - close[1]) / atrNow) : 0.0
+    rawMv  = nz(close - close[1])
+    stdSum = math.sum(perBar, lookbackBars)
+    rawSum = math.sum(rawMv, lookbackBars)
+    fixSum = atrWin > 0 ? rawSum / atrWin : 0.0
+    useFixedAtr ? fixSum : stdSum
+
+dailyMode = useDaily and timeframe.isintraday
+
+// One request.security per symbol (5 total). Rolling math is done INSIDE the request so that,
+// in daily mode, the window counts days (not intraday bars).
+// Daily mode: previous completed daily bar ([1]) with lookahead on = the documented non-repainting pattern.
+// Chart-timeframe mode: lookahead off, current bar (signals below are gated by barstate.isconfirmed).
+f_req(sym) =>
+    float out = na
+    if dailyMode
+        out := request.security(sym, "D", f_cum()[1], lookahead = barmerge.lookahead_on)
+    else
+        out := request.security(sym, timeframe.period, f_cum(), lookahead = barmerge.lookahead_off)
+    out
+
+stockCum = f_req(syminfo.tickerid)
+spyCum   = f_req("AMEX:SPY")
+qqqCum   = f_req("NASDAQ:QQQ")
+iwmCum   = f_req("AMEX:IWM")
+extraCum = f_req(extraTicker)
+
+rsSPY   = stockCum - spyCum
+rsQQQ   = stockCum - qqqCum
+rsIWM   = stockCum - iwmCum
+rsExtra = stockCum - extraCum
+
+// ===== SELECTED BENCHMARK =====
+selRS = switch selSource
+    "SPY" => rsSPY
+    "QQQ" => rsQQQ
+    "IWM" => rsIWM
+    =>       rsExtra
+selCum = switch selSource
+    "SPY" => spyCum
+    "QQQ" => qqqCum
+    "IWM" => iwmCum
+    =>       extraCum
+selName = switch selSource
+    "SPY" => "SPY"
+    "QQQ" => "QQQ"
+    "IWM" => "IWM"
+    =>       extraName
+
+// ===== PLOTS =====
+plot(selRS, "RS vs Selected Benchmark", color=color.new(color.blue, 0), linewidth=3)
+plot(showSPY   and selSource != "SPY"             ? rsSPY   : na, "RS vs SPY",             color=color.new(color.teal, 0),    linewidth=1)
+plot(showQQQ   and selSource != "QQQ"             ? rsQQQ   : na, "RS vs QQQ",             color=color.new(color.fuchsia, 0), linewidth=1)
+plot(showIWM   and selSource != "IWM"             ? rsIWM   : na, "RS vs IWM",             color=color.new(color.navy, 0),    linewidth=1)
+plot(showExtra and selSource != "Sector / Custom" ? rsExtra : na, "RS vs Sector / Custom", color=color.new(color.orange, 0),  linewidth=1)
+plot(showCum ? stockCum : na, "Stock (ATR Normalized)",              color=color.new(color.black, 0),  linewidth=1)
+plot(showCum ? selCum   : na, "Selected Benchmark (ATR Normalized)", color=color.new(color.purple, 0), linewidth=1)
+hline(0, "Zero Line", color=color.gray, linestyle=hline.style_dashed)
+
+// Background follows the visible selected-benchmark RS line
+bgcolor(na(selRS) ? na : (selRS > 0 ? color.new(color.green, 90) : color.new(color.red, 90)))
+
+// ===== SIGNALS (closed bars only) =====
+hiPrev   = ta.highest(selRS[1], hiLookback)
+xUp      = ta.crossover(selRS, 0)
+xDn      = ta.crossunder(selRS, 0)
+conf     = barstate.isconfirmed
+sigHigh  = conf and not na(hiPrev) and selRS > hiPrev
+sigUp    = conf and xUp
+sigDn    = conf and xDn
+
+// per-line crosses computed on every bar, then gated by the closed bar
+spyUpRaw = ta.crossover(rsSPY, 0)
+spyDnRaw = ta.crossunder(rsSPY, 0)
+qqqUpRaw = ta.crossover(rsQQQ, 0)
+qqqDnRaw = ta.crossunder(rsQQQ, 0)
+iwmUpRaw = ta.crossover(rsIWM, 0)
+iwmDnRaw = ta.crossunder(rsIWM, 0)
+extUpRaw = ta.crossover(rsExtra, 0)
+extDnRaw = ta.crossunder(rsExtra, 0)
+spyUp = conf and spyUpRaw
+spyDn = conf and spyDnRaw
+qqqUp = conf and qqqUpRaw
+qqqDn = conf and qqqDnRaw
+iwmUp = conf and iwmUpRaw
+iwmDn = conf and iwmDnRaw
+extUp = conf and extUpRaw
+extDn = conf and extDnRaw
+
+plotshape(sigHigh, "RS New High",         shape.triangleup, location.bottom, color.green, size=size.small)
+plotshape(sigUp,   "RS Cross Above Zero", shape.circle,     location.bottom, color.lime,  size=size.tiny)
+plotshape(sigDn,   "RS Cross Below Zero", shape.circle,     location.top,    color.red,   size=size.tiny)
+
+// ===== ALERTS (set alert frequency to "Once Per Bar Close") =====
+alertcondition(sigUp,   "Selected RS Crosses Above Zero", "Selected-benchmark RS crossed above zero")
+alertcondition(sigDn,   "Selected RS Crosses Below Zero", "Selected-benchmark RS crossed below zero")
+alertcondition(sigHigh, "Selected RS New High",           "Selected-benchmark RS made a new high")
+
+alertcondition(spyUp, "RS vs SPY Crosses Above Zero",           "RS vs SPY crossed above zero")
+alertcondition(spyDn, "RS vs SPY Crosses Below Zero",           "RS vs SPY crossed below zero")
+alertcondition(qqqUp, "RS vs QQQ Crosses Above Zero",           "RS vs QQQ crossed above zero")
+alertcondition(qqqDn, "RS vs QQQ Crosses Below Zero",           "RS vs QQQ crossed below zero")
+alertcondition(iwmUp, "RS vs IWM Crosses Above Zero",           "RS vs IWM crossed above zero")
+alertcondition(iwmDn, "RS vs IWM Crosses Below Zero",           "RS vs IWM crossed below zero")
+alertcondition(extUp, "RS vs Sector/Custom Crosses Above Zero", "RS vs sector/custom crossed above zero")
+alertcondition(extDn, "RS vs Sector/Custom Crosses Below Zero", "RS vs sector/custom crossed below zero")
+
+// ===== RIGHT-EDGE LABELS (delete and redraw, auto-spaced) =====
+var array<label> allLabels = array.new_label(0)
+
+if barstate.islast
+    for lbl in allLabels
+        label.delete(lbl)
+    array.clear(allLabels)
+
+    if showLabels
+        vals  = array.new_float()
+        names = array.new_string()
+        bgs   = array.new_color()
+        fgs   = array.new_color()
+
+        if not na(selRS)
+            array.push(vals, selRS)
+            array.push(names, "RS-" + selName)
+            array.push(bgs, color.blue)
+            array.push(fgs, color.white)
+        if showSPY and selSource != "SPY" and not na(rsSPY)
+            array.push(vals, rsSPY)
+            array.push(names, "RS-SPY")
+            array.push(bgs, color.teal)
+            array.push(fgs, color.white)
+        if showQQQ and selSource != "QQQ" and not na(rsQQQ)
+            array.push(vals, rsQQQ)
+            array.push(names, "RS-QQQ")
+            array.push(bgs, color.fuchsia)
+            array.push(fgs, color.white)
+        if showIWM and selSource != "IWM" and not na(rsIWM)
+            array.push(vals, rsIWM)
+            array.push(names, "RS-IWM")
+            array.push(bgs, color.navy)
+            array.push(fgs, color.white)
+        if showExtra and selSource != "Sector / Custom" and not na(rsExtra)
+            array.push(vals, rsExtra)
+            array.push(names, "RS-" + extraName)
+            array.push(bgs, color.orange)
+            array.push(fgs, color.white)
+
+        n = array.size(vals)
+        if n > 0
+            order = array.sort_indices(vals, order.descending)
+            adjY  = array.new_float()
+            for i = 0 to n - 1
+                array.push(adjY, array.get(vals, array.get(order, i)))
+            if n > 1
+                for k = 0 to n - 2
+                    i = n - 2 - k
+                    if array.get(adjY, i) - array.get(adjY, i + 1) < minSep
+                        array.set(adjY, i, array.get(adjY, i + 1) + minSep)
+                for i = 1 to n - 1
+                    if array.get(adjY, i - 1) - array.get(adjY, i) < minSep
+                        array.set(adjY, i, array.get(adjY, i - 1) - minSep)
+            for i = 0 to n - 1
+                idx = array.get(order, i)
+                lbl = label.new(bar_index, array.get(adjY, i),
+                     array.get(names, idx) + " " + str.tostring(array.get(vals, idx), "0.0"),
+                     style=label.style_label_left,
+                     color=array.get(bgs, idx),
+                     textcolor=array.get(fgs, idx),
+                     size=size.small)
+                array.push(allLabels, lbl)
